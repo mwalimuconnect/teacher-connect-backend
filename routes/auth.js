@@ -1,8 +1,15 @@
 const express = require('express');
 const router = express.Router();
 const bcrypt = require('bcryptjs');
-const jwt = require('jsonwebtoken');
 const User = require('../models/User');
+const { attachUser, signToken, checkAccess } = require('../middleware/auth');
+
+// Reads the login token (if any) on every auth route
+router.use(attachUser);
+
+// Roles a person may pick for themselves. 'Admin' is handled separately
+// and always needs the admin passcode.
+const SELF_SERVICE_ROLES = ['Member Teacher', 'Job Seeker (BOM)', 'Representative'];
 
 // ================================================================
 // 1. REGISTER ENDPOINT (/api/auth/register)
@@ -53,13 +60,28 @@ router.post('/register', async (req, res) => {
       });
     }
 
-    const isAdminRole = String(role || '').toLowerCase() === 'admin';
+    // ---- Role handling: only known roles are accepted ----
+    const requestedRole = String(role || 'Member Teacher').trim();
+    const isAdminRole = requestedRole.toLowerCase() === 'admin';
+    let finalRole;
+
     if (isAdminRole) {
       const expectedPasscode = process.env.ADMIN_PASSCODE;
       if (!expectedPasscode || String(adminPasscode) !== String(expectedPasscode)) {
         return res.status(401).json({
           success: false,
           message: 'Invalid Admin Security Passcode.',
+        });
+      }
+      finalRole = 'Admin';
+    } else {
+      finalRole = SELF_SERVICE_ROLES.find(
+        (r) => r.toLowerCase() === requestedRole.toLowerCase()
+      );
+      if (!finalRole) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid role selected.',
         });
       }
     }
@@ -89,7 +111,7 @@ router.post('/register', async (req, res) => {
       subjects: cleanSubjectCombo,
       subject: cleanSubjectCombo,
       currentSchool: currentSchool ? String(currentSchool).trim() : '',
-      role: role || 'Member Teacher',
+      role: finalRole,
       password: hashedPassword,
       status: isAdminRole ? 'approved' : 'pending',
       isApproved: isAdminRole,
@@ -98,13 +120,7 @@ router.post('/register', async (req, res) => {
 
     await user.save();
 
-    // Generate valid JWT token
-    const token = jwt.sign(
-      { userId: user._id, role: user.role, phone: user.phone },
-      process.env.JWT_SECRET || 'fallback_secret_key',
-      { expiresIn: '30d' }
-    );
-
+    // Accounts waiting for approval get no login token
     if (user.status === 'pending' || !user.isApproved) {
       return res.status(201).json({
         success: true,
@@ -117,9 +133,10 @@ router.post('/register', async (req, res) => {
           role: user.role,
           status: user.status,
         },
-        token,
       });
     }
+
+    const token = signToken(user);
 
     return res.status(201).json({
       success: true,
@@ -173,21 +190,36 @@ router.post('/login', async (req, res) => {
 
     const dbPassword = user.password ? String(user.password) : '';
     let isMatch = false;
+    let upgradeLegacyPassword = false;
+
     if (dbPassword.startsWith('$2')) {
+      // Normal case: bcrypt hash
       try {
         isMatch = await bcrypt.compare(inputPassword, dbPassword);
       } catch (err) {
         isMatch = false;
       }
+    } else if (dbPassword.length > 0 && dbPassword === inputPassword) {
+      // Old account that still has a plain-text password.
+      // Accept it once, then replace it with a bcrypt hash below.
+      isMatch = true;
+      upgradeLegacyPassword = true;
     }
 
-    const isPlaintextMatch = dbPassword === inputPassword;
-
-    if (!isMatch && !isPlaintextMatch) {
+    if (!isMatch) {
       return res.status(401).json({
         success: false,
         message: 'Invalid credentials. Please check your phone number and password.',
       });
+    }
+
+    if (upgradeLegacyPassword) {
+      try {
+        const newHash = await bcrypt.hash(inputPassword, 10);
+        await User.updateOne({ _id: user._id }, { $set: { password: newHash } });
+      } catch (err) {
+        console.error('Password upgrade failed:', err.message);
+      }
     }
 
     if (user.status === 'pending' || !user.isApproved) {
@@ -205,11 +237,7 @@ router.post('/login', async (req, res) => {
       });
     }
 
-    const token = jwt.sign(
-      { userId: user._id, role: user.role, phone: user.phone },
-      process.env.JWT_SECRET || 'fallback_secret_key',
-      { expiresIn: '30d' }
-    );
+    const token = signToken(user);
 
     return res.status(200).json({
       success: true,
@@ -222,6 +250,7 @@ router.post('/login', async (req, res) => {
         subjectCombination: user.subjectCombination || user.subjects || '',
         role: user.role,
         status: user.status,
+        profilePhotoUrl: user.profilePhotoUrl || user.profilePhoto || '',
       },
       token,
     });
@@ -330,12 +359,21 @@ router.post('/reset-password', async (req, res) => {
 // ================================================================
 router.get('/profile', async (req, res) => {
   try {
-    const userId = req.query.userId || (req.user && req.user.userId);
+    const userId = req.query.userId || (req.user && req.user.id);
 
     if (!userId) {
       return res.status(400).json({
         success: false,
         message: 'User ID is required to fetch profile.',
+      });
+    }
+
+    const access = checkAccess(req, userId);
+    if (!access.ok) {
+      return res.status(access.status).json({
+        success: false,
+        authRequired: access.authRequired || false,
+        message: access.message,
       });
     }
 
@@ -351,6 +389,9 @@ router.get('/profile', async (req, res) => {
     const rawCanEdit = user.canEditTsc;
     const canEditVal = rawCanEdit === true || String(rawCanEdit).toLowerCase() === 'true' || rawCanEdit === 1;
 
+    // The National ID is only shown to a verified owner or an admin
+    const nationalIdValue = access.verified ? (user.nationalId || user.idNumber || '') : '';
+
     return res.status(200).json({
       success: true,
       user: {
@@ -360,7 +401,7 @@ router.get('/profile', async (req, res) => {
         phone: user.phone,
         // Non-editable Identity Fields & Admin Permission Flag
         tscNumber: user.tscNumber || '',
-        nationalId: user.nationalId || user.idNumber || '',
+        nationalId: nationalIdValue,
         canEditTsc: canEditVal, // Explicitly passed for Flutter state parsing
         // Editable Profile Fields
         currentSchool: user.currentSchool || '',
@@ -406,12 +447,21 @@ router.put('/profile', async (req, res) => {
       profilePhoto,
     } = req.body || {};
 
-    const targetUserId = userId || (req.user && req.user.userId);
+    const targetUserId = userId || (req.user && req.user.id);
 
     if (!targetUserId) {
       return res.status(400).json({
         success: false,
         message: 'User ID is required to update profile.',
+      });
+    }
+
+    const access = checkAccess(req, targetUserId);
+    if (!access.ok) {
+      return res.status(access.status).json({
+        success: false,
+        authRequired: access.authRequired || false,
+        message: access.message,
       });
     }
 
@@ -476,7 +526,7 @@ router.put('/profile', async (req, res) => {
       user.subjectCombination = String(newSubject).trim();
       user.subjects = String(newSubject).trim();
     }
-    
+
     // Save photo to both keys for complete data consistency across the app
     if (resolvedPhoto !== undefined) {
       user.profilePhotoUrl = resolvedPhoto;
@@ -494,7 +544,7 @@ router.put('/profile', async (req, res) => {
         fullName: user.fullName,
         phone: user.phone,
         tscNumber: user.tscNumber,
-        nationalId: user.nationalId,
+        nationalId: access.verified ? user.nationalId : '',
         canEditTsc: user.canEditTsc,
         currentSchool: user.currentSchool,
         county: user.county,
@@ -527,6 +577,15 @@ router.put('/update-photo/:userId', async (req, res) => {
       return res.status(400).json({
         success: false,
         message: 'User ID and profile photo URL are required.',
+      });
+    }
+
+    const access = checkAccess(req, userId);
+    if (!access.ok) {
+      return res.status(access.status).json({
+        success: false,
+        authRequired: access.authRequired || false,
+        message: access.message,
       });
     }
 
