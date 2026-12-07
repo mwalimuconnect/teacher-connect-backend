@@ -2,6 +2,10 @@ const express = require('express');
 const mongoose = require('mongoose');
 const router = express.Router();
 const Listing = require('../models/Listing');
+const { attachUser, isEnforced, requireAdmin } = require('../middleware/auth');
+
+// Reads the login token (if any) on every listings route
+router.use(attachUser);
 
 // Decided by the SERVER, never by the app.
 // true  = new listings appear immediately (current behaviour)
@@ -150,6 +154,55 @@ const formatListing = (item) => {
       tscNumber: displayTsc,
     },
   };
+};
+
+// =========================================================
+// HELPERS: who may change a listing
+// =========================================================
+const last9Digits = (value) =>
+  String(value || '').replace(/\D/g, '').slice(-9);
+
+const isListingOwner = (listing, user) => {
+  const uid = String(user.id);
+  if (String(listing.userId || '') === uid || String(listing.user || '') === uid) {
+    return true;
+  }
+  // Older listings saved before userId was stored: match on phone number
+  const listingPhone = last9Digits(listing.contactPhone || listing.phone || listing.phoneNumber);
+  const userPhone = last9Digits(user.phone);
+  return listingPhone.length === 9 && listingPhone === userPhone;
+};
+
+// Returns the listing if the caller may change it. Otherwise sends the
+// error response itself and returns null.
+const authorizeListingChange = async (req, res) => {
+  const listing = await Listing.findById(req.params.id);
+  if (!listing) {
+    res.status(404).json({ success: false, message: 'Listing not found' });
+    return null;
+  }
+
+  if (!req.user) {
+    if (isEnforced()) {
+      res.status(401).json({
+        success: false,
+        authRequired: true,
+        message: 'Please log in again to continue.',
+      });
+      return null;
+    }
+    return listing; // older app version without a token
+  }
+
+  if (req.user.isAdmin || isListingOwner(listing, req.user)) {
+    return listing;
+  }
+
+  res.status(403).json({
+    success: false,
+    message: 'You can only change your own listings.',
+  });
+  return null;
 };
 
 // =========================================================
@@ -321,10 +374,21 @@ router.post('/', async (req, res) => {
   try {
     const body = req.body;
 
+    if (!req.user && isEnforced()) {
+      return res.status(401).json({
+        success: false,
+        authRequired: true,
+        message: 'Please log in again to continue.',
+      });
+    }
+
     // ---- One listing per person per category ----
     const category =
       body.type || body.category || body.listingCategory || 'TSC Swap';
-    const userId = mongoose.Types.ObjectId.isValid(body.userId)
+    // A logged-in user's id always comes from the token, never from the app
+    const userId = req.user
+      ? String(req.user.id)
+      : mongoose.Types.ObjectId.isValid(body.userId)
       ? String(body.userId)
       : null;
 
@@ -425,7 +489,17 @@ router.post('/', async (req, res) => {
 // =========================================================
 const handleUpdate = async (req, res) => {
   try {
+    const existingListing = await authorizeListingChange(req, res);
+    if (!existingListing) return;
+
     const updateData = { ...req.body };
+
+    // Ordinary members may not change approval, payment, price or ownership
+    if (req.user && !req.user.isAdmin) {
+      ['isApproved', 'status', 'isPaid', 'price', 'userId', 'user', 'createdAt'].forEach(
+        (field) => delete updateData[field]
+      );
+    }
 
     if (updateData.status === 'approved' || updateData.isApproved === true) {
       updateData.status = 'approved';
@@ -463,6 +537,9 @@ router.patch('/:id', handleUpdate);
 // =========================================================
 router.delete('/:id', async (req, res) => {
   try {
+    const allowedListing = await authorizeListingChange(req, res);
+    if (!allowedListing) return;
+
     const deletedListing = await Listing.findByIdAndDelete(req.params.id);
 
     if (!deletedListing) {
@@ -482,7 +559,7 @@ router.delete('/:id', async (req, res) => {
 // =========================================================
 // 7. ENHANCED MIGRATION ROUTE: Sync TSC numbers via User ID or Phone Match
 // =========================================================
-router.get('/admin/sync-tsc', async (req, res) => {
+router.get('/admin/sync-tsc', requireAdmin, async (req, res) => {
   try {
     const User = require('../models/User');
 
@@ -513,7 +590,6 @@ router.get('/admin/sync-tsc', async (req, res) => {
             // Ignore invalid ObjectId cast errors
           }
         }
-
         // 2. Fallback: Try matching by Phone Number if User ID wasn't linked
         if (!userDoc) {
           const phone = (listing.phone || listing.contactPhone || listing.phoneNumber || '').toString().trim();
