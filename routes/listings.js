@@ -1,6 +1,12 @@
 const express = require('express');
+const mongoose = require('mongoose');
 const router = express.Router();
 const Listing = require('../models/Listing');
+
+// Decided by the SERVER, never by the app.
+// true  = new listings appear immediately (current behaviour)
+// false = new listings wait for an admin to approve them
+const AUTO_APPROVE_NEW_LISTINGS = true;
 
 // =========================================================
 // HELPER: Format listing data consistently for Flutter UI
@@ -49,7 +55,7 @@ const formatListing = (item) => {
     userObj.name ||
     '';
 
-    // 4. Safe TSC Number Extraction
+  // 4. Safe TSC Number Extraction
   // Extract all possible values into an array
   const candidates = [
     userObj.tscNumber,
@@ -185,7 +191,7 @@ router.get('/', async (req, res) => {
 
       if (filter.$or) {
         filter = {
-          $and: [{$or: filter.$or }, {$or: categoryFilter }],
+          $and: [{ $or: filter.$or }, { $or: categoryFilter }],
         };
       } else {
         filter.$or = categoryFilter;
@@ -246,7 +252,7 @@ router.get('/type/:type', async (req, res) => {
       }
 
       typeQuery = {
-        $and: [{$or: typeQuery.$or }, {$or: categoryFilter }],
+        $and: [{ $or: typeQuery.$or }, { $or: categoryFilter }],
       };
     }
 
@@ -278,7 +284,7 @@ router.get('/:id', async (req, res) => {
       return res.status(404).json({ success: false, message: 'Listing not found' });
     }
 
-    // 🔑 Robust Ownership Check
+    // Robust Ownership Check
     const listingUserId = String(listing.userId?._id || listing.userId || listing.user?._id || listing.user || '');
     const requestingUserId = String(userId || '');
     const isOwner = requestingUserId && listingUserId && requestingUserId === listingUserId;
@@ -309,10 +315,58 @@ router.get('/:id', async (req, res) => {
 
 // =========================================================
 // 4. CREATE NEW LISTING (/api/listings)
+//    One listing per person per category
 // =========================================================
 router.post('/', async (req, res) => {
   try {
     const body = req.body;
+
+    // ---- One listing per person per category ----
+    const category =
+      body.type || body.category || body.listingCategory || 'TSC Swap';
+    const userId = mongoose.Types.ObjectId.isValid(body.userId)
+      ? String(body.userId)
+      : null;
+
+    const phoneRaw = String(
+      body.contactPhone || body.phone || body.phoneNumber || ''
+    ).trim();
+    const last9 = phoneRaw.replace(/\D/g, '').slice(-9);
+    const phoneVariants =
+      last9.length === 9
+        ? [last9, '0' + last9, '254' + last9, '+254' + last9, phoneRaw]
+        : phoneRaw
+        ? [phoneRaw]
+        : [];
+
+    const ownerConditions = [];
+    if (userId) {
+      ownerConditions.push({ userId: userId }, { user: userId });
+    }
+    if (phoneVariants.length) {
+      ownerConditions.push(
+        { phone: { $in: phoneVariants } },
+        { contactPhone: { $in: phoneVariants } },
+        { phoneNumber: { $in: phoneVariants } }
+      );
+    }
+
+    if (ownerConditions.length) {
+      const existing = await Listing.findOne({
+        $and: [
+          { $or: [{ type: category }, { category: category }] },
+          { $or: ownerConditions },
+        ],
+      });
+
+      if (existing) {
+        return res.status(409).json({
+          success: false,
+          message: `You already have a ${category} listing. Please edit or delete it instead of posting another.`,
+        });
+      }
+    }
+
     const tscCaptured =
       body.tscNumber || body.tscNo || body.tsc || body.tsc_number || '';
 
@@ -344,8 +398,12 @@ router.post('/', async (req, res) => {
       type: body.type || body.category || body.listingCategory || 'TSC Swap',
       category: body.category || body.type || body.listingCategory || 'TSC Swap',
       status: 'pending',
-      isApproved: body.isApproved === true || body.status === 'approved',
+      isApproved: AUTO_APPROVE_NEW_LISTINGS,
+      isPaid: false,
       createdAt: new Date(),
+      // Link the listing to the account that posted it (invalid ids are dropped)
+      userId: userId || undefined,
+      user: userId || undefined,
     };
 
     const newListing = new Listing(listingData);
@@ -435,7 +493,7 @@ router.get('/admin/sync-tsc', async (req, res) => {
     for (const listing of listings) {
       // Extract raw listing TSC value
       const rawTsc = (listing.tscNumber || listing.tscNo || listing.tsc || '').toString().trim();
-      
+
       // Check if current listing lacks a valid numeric/alphanumeric TSC
       const isCurrentTscInvalid =
         rawTsc === '' ||
@@ -464,8 +522,8 @@ router.get('/admin/sync-tsc', async (req, res) => {
               $or: [
                 { phone: phone },
                 { phoneNumber: phone },
-                { contactPhone: phone }
-              ]
+                { contactPhone: phone },
+              ],
             });
           }
         }
@@ -473,7 +531,7 @@ router.get('/admin/sync-tsc', async (req, res) => {
         // 3. If User found, extract valid TSC number
         if (userDoc) {
           const foundTsc = (userDoc.tscNumber || userDoc.tscNo || userDoc.tsc || '').toString().trim();
-          
+
           if (
             foundTsc &&
             foundTsc.toUpperCase() !== 'N/A' &&
@@ -507,5 +565,5 @@ router.get('/admin/sync-tsc', async (req, res) => {
       .json({ success: false, error: err.message || 'Migration failed' });
   }
 });
-            
+
 module.exports = router;
