@@ -462,7 +462,9 @@ router.post('/', async (req, res) => {
       if (existing) {
         return res.status(409).json({
           success: false,
-          message: `You already have a ${category} listing. Please edit or delete it instead of posting another.`,
+          message: postedByAdmin
+            ? `This member already has a ${category} listing. Edit or delete that one instead.`
+            : `You already have a ${category} listing. Please edit or delete it instead of posting another.`,
         });
       }
     }
