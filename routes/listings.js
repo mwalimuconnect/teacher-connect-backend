@@ -2,6 +2,7 @@ const express = require('express');
 const mongoose = require('mongoose');
 const router = express.Router();
 const Listing = require('../models/Listing');
+const User = require('../models/User');
 const { attachUser, isEnforced, requireAdmin } = require('../middleware/auth');
 
 // Reads the login token (if any) on every listings route
@@ -372,7 +373,14 @@ router.get('/:id', async (req, res) => {
 // =========================================================
 router.post('/', async (req, res) => {
   try {
-    const body = req.body;
+    // Copy the body and strip fields only the server may set
+    const body = { ...req.body };
+    const memberPhoneRaw =
+      req.user && req.user.isAdmin ? String(body.memberPhone || '').trim() : '';
+    delete body.memberPhone;
+    delete body.memberId;
+    delete body.postedByAdmin;
+    delete body.forMember;
 
     if (!req.user && isEnforced()) {
       return res.status(401).json({
@@ -386,11 +394,39 @@ router.post('/', async (req, res) => {
     const category =
       body.type || body.category || body.listingCategory || 'TSC Swap';
     // A logged-in user's id always comes from the token, never from the app
-    const userId = req.user
+    let userId = req.user
       ? String(req.user.id)
       : mongoose.Types.ObjectId.isValid(body.userId)
       ? String(body.userId)
       : null;
+    let postedByAdmin = null;
+
+    // Admin posting on behalf of a registered member, matched by phone number
+    if (req.user && req.user.isAdmin && memberPhoneRaw) {
+      const last9 = memberPhoneRaw.replace(/\D/g, '').slice(-9);
+      if (last9.length !== 9) {
+        return res.status(400).json({
+          success: false,
+          message: 'Enter a valid member phone number.',
+        });
+      }
+      const member = await User.findOne({
+        phone: { $in: [last9, '0' + last9, '254' + last9, '+254' + last9] },
+      });
+      if (!member || member.status === 'pending' || member.status === 'rejected') {
+        return res.status(404).json({
+          success: false,
+          message:
+            'No approved member is registered with that phone number. Ask the member to register first.',
+        });
+      }
+      userId = String(member._id);
+      // The member's own phone is the owner key, so both sides match the listing
+      body.contactPhone = member.phone;
+      body.phone = member.phone;
+      body.phoneNumber = member.phone;
+      postedByAdmin = { id: String(req.user.id), name: req.user.name || '' };
+    }
 
     const phoneRaw = String(
       body.contactPhone || body.phone || body.phoneNumber || ''
@@ -468,6 +504,7 @@ router.post('/', async (req, res) => {
       // Link the listing to the account that posted it (invalid ids are dropped)
       userId: userId || undefined,
       user: userId || undefined,
+      postedByAdmin: postedByAdmin || undefined,
     };
 
     const newListing = new Listing(listingData);
@@ -590,6 +627,7 @@ router.get('/admin/sync-tsc', requireAdmin, async (req, res) => {
             // Ignore invalid ObjectId cast errors
           }
         }
+
         // 2. Fallback: Try matching by Phone Number if User ID wasn't linked
         if (!userDoc) {
           const phone = (listing.phone || listing.contactPhone || listing.phoneNumber || '').toString().trim();
